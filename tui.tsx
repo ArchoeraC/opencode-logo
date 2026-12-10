@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url"
 import type { TuiPlugin, TuiThemeCurrent } from "@opencode-ai/plugin/tui"
 
 // ================== 版本与仓库 ==================
-const PLUGIN_VERSION = "1.0.0" // 发新版时改这里，并同步改仓库里的 plugin-manifest.json
+const PLUGIN_VERSION = "1.0.1" // 发新版时改这里，并同步改仓库里的 plugin-manifest.json
 
 const PLUGIN_MANIFEST =
   "https://raw.githubusercontent.com/ArchoeraC/opencode-logo/main/plugin-manifest.json"
@@ -331,7 +331,7 @@ const tui: TuiPlugin = async (api: any) => {
       else applyPreset(v)
     })
     if (!ok) {
-      console.error("[custom-logo] 当前版本没有可用的弹窗 API，请使用 /logo-sync /logo-update")
+      console.error("[custom-logo] 当前版本没有可用的弹窗 API")
     }
   }
 
@@ -353,7 +353,6 @@ const tui: TuiPlugin = async (api: any) => {
             title: "Logo → 同步主题",
             category: "Plugin",
             namespace: "palette",
-            slashName: "logo-sync",
             run: syncThemes,
           },
           {
@@ -361,7 +360,6 @@ const tui: TuiPlugin = async (api: any) => {
             title: "Logo → 更新插件",
             category: "Plugin",
             namespace: "palette",
-            slashName: "logo-update",
             run: updatePlugin,
           },
           {
@@ -369,7 +367,6 @@ const tui: TuiPlugin = async (api: any) => {
             title: "Logo → 回滚插件",
             category: "Plugin",
             namespace: "palette",
-            slashName: "logo-rollback",
             run: rollbackPlugin,
           },
           {
