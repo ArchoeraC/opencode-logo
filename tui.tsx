@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url"
 import type { TuiPlugin, TuiThemeCurrent } from "@opencode-ai/plugin/tui"
 
 // ================== 版本与仓库 ==================
-const PLUGIN_VERSION = "1.0.1" // 发新版时改这里，并同步改仓库里的 plugin-manifest.json
+const PLUGIN_VERSION = "1.0.2"
 
 const PLUGIN_MANIFEST =
   "https://raw.githubusercontent.com/ArchoeraC/opencode-logo/main/plugin-manifest.json"
@@ -31,9 +31,11 @@ const CURRENT = join(DIR, ".current")
 const BACKUP = join(DIR, ".plugin-backup")
 const SKIP = new Set(["tui.tsx", "common.tsx"])
 
-const SYNC = "__sync__"
+const REPO = "__repo__"
 const UPDATE = "__update__"
 const ROLLBACK = "__rollback__"
+const INSTALL_ALL = "__all__"
+const RECOVER = "__recover__"
 
 type Theme = (p: { theme: TuiThemeCurrent }) => any
 
@@ -172,18 +174,37 @@ const tui: TuiPlugin = async (api: any) => {
     return false
   }
 
-  // ---------------- 主题同步 ----------------
-  async function syncThemes() {
+  // ---------------- 主题仓库 ----------------
+  async function fetchIndex(): Promise<any[]> {
+    const res = await fetch(`${THEME_REPO}/index.json?t=${Date.now()}`)
+    if (!res.ok) throw new Error(`index.json 返回 ${res.status}`)
+    const index: any = await res.json()
+    const remote: any[] = index.themes ?? []
+    if (!remote.length) throw new Error("仓库里没有主题")
+    return remote
+  }
+
+  async function downloadOne(item: any, label?: string): Promise<string> {
+    const fr = await fetch(`${THEME_REPO}/${item.file}?t=${Date.now()}`)
+    if (!fr.ok) throw new Error(`HTTP ${fr.status}`)
+    const text = await fr.text()
+    if (item.sha256) {
+      const got = createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex")
+      if (got !== item.sha256) throw new Error("sha256 不匹配")
+    }
+    writeFileSync(join(DIR, `${item.name}.tsx`), text)
+    const t = await importTheme(`${item.name}.tsx`)
+    if (!t) throw new Error("无法加载")
+    setThemes({ ...themes(), [item.name]: t })
+    if (label) setStatus(label)
+    return item.name
+  }
+
+  async function downloadMany(remote: any[]) {
     if (busy()) return
     setBusy(true)
     setStatus("连接主题仓库…")
     try {
-      const res = await fetch(`${THEME_REPO}/index.json?t=${Date.now()}`)
-      if (!res.ok) throw new Error(`index.json 返回 ${res.status}`)
-      const index: any = await res.json()
-      const remote: any[] = index.themes ?? []
-      if (!remote.length) throw new Error("仓库里没有主题")
-
       const local = new Set(names())
       const added: string[] = []
       const failed: string[] = []
@@ -194,17 +215,7 @@ const tui: TuiPlugin = async (api: any) => {
         setStatus(`同步主题 ${i + 1}/${total}  ${item.name}  ${bar(i, total)}`)
         if (local.has(item.name)) continue
         try {
-          const fr = await fetch(`${THEME_REPO}/${item.file}?t=${Date.now()}`)
-          if (!fr.ok) throw new Error(`HTTP ${fr.status}`)
-          const text = await fr.text()
-          if (item.sha256) {
-            const got = createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex")
-            if (got !== item.sha256) throw new Error("sha256 不匹配")
-          }
-          writeFileSync(join(DIR, `${item.name}.tsx`), text)
-          const t = await importTheme(`${item.name}.tsx`)
-          if (!t) throw new Error("无法加载")
-          setThemes({ ...themes(), [item.name]: t })
+          await downloadOne(item)
           added.push(item.name)
         } catch (e: any) {
           console.error(`[custom-logo] 下载 ${item.name} 失败:`, e)
@@ -218,8 +229,66 @@ const tui: TuiPlugin = async (api: any) => {
       else flash(`⚠ 成功 ${added.length} 套，失败: ${failed.join(", ")}`)
     } catch (e: any) {
       setBusy(false)
-      console.error("[custom-logo] 主题同步失败:", e)
+      console.error("[custom-logo] 同步失败:", e)
       flash(`❌ 同步失败: ${e?.message ?? e}`)
+    }
+  }
+
+  async function installSingle(remote: any[], name: string) {
+    const item = remote.find((t) => t.name === name)
+    if (!item) return
+    setBusy(true)
+    setStatus(`下载 ${name}…`)
+    try {
+      await downloadOne(item)
+      setBusy(false)
+      applyPreset(name)
+      flash(`✅ 已安装并切换到 ${name}`)
+    } catch (e: any) {
+      setBusy(false)
+      console.error(`[custom-logo] 安装 ${name} 失败:`, e)
+      flash(`❌ 安装 ${name} 失败: ${e?.message ?? e}`)
+    }
+  }
+
+  /** 打开「选择要安装的主题」二级菜单 */
+  async function openRepoMenu() {
+    if (busy()) return
+    setStatus("读取主题仓库…")
+    let remote: any[] = []
+    try {
+      remote = await fetchIndex()
+    } catch (e: any) {
+      setStatus("")
+      flash(`❌ 读取仓库失败: ${e?.message ?? e}`)
+      return
+    }
+    setStatus("")
+
+    const local = new Set(names())
+    const missing = remote.filter((t) => !local.has(t.name))
+
+    const options: { title: string; value: string; description?: string }[] = [
+      {
+        title: `⬇ 全部安装${missing.length ? `（${missing.length} 个未安装）` : "（已全部安装）"}`,
+        value: INSTALL_ALL,
+      },
+      ...remote.map((t) => ({
+        title: local.has(t.name) ? `${t.name}（已安装，覆盖更新）` : t.name,
+        value: t.name,
+        description: [t.title, t.subtitle].filter(Boolean).join(" · "),
+      })),
+    ]
+
+    const ok = showMenu("从仓库安装主题", options, (v) => {
+      if (v === INSTALL_ALL) downloadMany(remote)
+      else installSingle(remote, v)
+    })
+
+    // 弹窗不可用时的兜底：直接全部安装
+    if (!ok) {
+      console.error("[custom-logo] 无弹窗 API，回退为全部安装")
+      downloadMany(remote)
     }
   }
 
@@ -248,7 +317,6 @@ const tui: TuiPlugin = async (api: any) => {
         : ["tui.tsx", "common.tsx", "package.json"]
       if (!files.includes("tui.tsx")) throw new Error("manifest 必须包含 tui.tsx")
 
-      // 1) 全部下载到内存（任一失败就中止，不落盘）
       const payload: { name: string; text: string }[] = []
       for (let i = 0; i < files.length; i++) {
         const name = files[i]
@@ -263,7 +331,6 @@ const tui: TuiPlugin = async (api: any) => {
         payload.push({ name, text })
       }
 
-      // 2) 备份当前文件
       if (!existsSync(BACKUP)) mkdirSync(BACKUP, { recursive: true })
       for (const { name } of payload) {
         const src = join(DIR, name)
@@ -271,7 +338,6 @@ const tui: TuiPlugin = async (api: any) => {
       }
       writeFileSync(join(BACKUP, ".version"), PLUGIN_VERSION)
 
-      // 3) 覆盖（先写 .new 再改名，降低写一半的风险）
       for (const { name, text } of payload) {
         const dst = join(DIR, name)
         const tmp = `${dst}.new`
@@ -308,28 +374,26 @@ const tui: TuiPlugin = async (api: any) => {
     }
   }
 
-  // ---------------- 菜单 ----------------
+  // ---------------- 主菜单 ----------------
   function openMenu() {
     setStatus("")
-    const options = [
+    const options: { title: string; value: string; description?: string }[] = [
       ...names().map((n) => ({
         title: n === current() ? `${n}（当前）` : n,
         value: n,
       })),
-      { title: "⟳ 同步主题仓库", value: SYNC, description: THEME_REPO },
-      {
-        title: "⤴ 检查插件更新",
-        value: UPDATE,
-        description: `当前 v${PLUGIN_VERSION}`,
-      },
-      { title: "↩ 回滚插件版本", value: ROLLBACK, description: "恢复上次更新前" },
+      { title: "⟳ 从仓库安装主题…", value: REPO },
+      { title: "⤴ 检查插件更新", value: UPDATE, description: `当前 v${PLUGIN_VERSION}` },
+      { title: "↩ 回滚插件版本", value: ROLLBACK },
     ]
+
     const ok = showMenu("选择主题", options, (v) => {
-      if (v === SYNC) syncThemes()
+      if (v === REPO) openRepoMenu()
       else if (v === UPDATE) updatePlugin()
       else if (v === ROLLBACK) rollbackPlugin()
       else applyPreset(v)
     })
+
     if (!ok) {
       console.error("[custom-logo] 当前版本没有可用的弹窗 API")
     }
@@ -348,34 +412,10 @@ const tui: TuiPlugin = async (api: any) => {
             slashName: "logo",
             run: openMenu,
           },
-          {
-            name: "logo.sync",
-            title: "Logo → 同步主题",
-            category: "Plugin",
-            namespace: "palette",
-            run: syncThemes,
-          },
-          {
-            name: "logo.update",
-            title: "Logo → 更新插件",
-            category: "Plugin",
-            namespace: "palette",
-            run: updatePlugin,
-          },
-          {
-            name: "logo.rollback",
-            title: "Logo → 回滚插件",
-            category: "Plugin",
-            namespace: "palette",
-            run: rollbackPlugin,
-          },
-          {
-            name: "logo.next",
-            title: "Logo → 下一套",
-            category: "Plugin",
-            namespace: "palette",
-            run: nextTheme,
-          },
+          { name: "logo.repo", title: "Logo → 从仓库安装", category: "Plugin", namespace: "palette", run: openRepoMenu },
+          { name: "logo.update", title: "Logo → 更新插件", category: "Plugin", namespace: "palette", run: updatePlugin },
+          { name: "logo.rollback", title: "Logo → 回滚插件", category: "Plugin", namespace: "palette", run: rollbackPlugin },
+          { name: "logo.next", title: "Logo → 下一套", category: "Plugin", namespace: "palette", run: nextTheme },
         ],
         bindings: [{ key: "ctrl+shift+l", cmd: "logo.next", desc: "Next home logo" }],
       })
