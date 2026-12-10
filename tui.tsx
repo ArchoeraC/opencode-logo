@@ -1,0 +1,391 @@
+/** @jsxImportSource @opentui/solid */
+import { createSignal } from "solid-js"
+import {
+  readFileSync,
+  writeFileSync,
+  readdirSync,
+  mkdirSync,
+  copyFileSync,
+  existsSync,
+  renameSync,
+} from "node:fs"
+import { createHash } from "node:crypto"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import type { TuiPlugin, TuiThemeCurrent } from "@opencode-ai/plugin/tui"
+
+// ================== 版本与仓库 ==================
+const PLUGIN_VERSION = "1.0.0" // 发新版时改这里，并同步改仓库里的 plugin-manifest.json
+
+const PLUGIN_MANIFEST =
+  "https://raw.githubusercontent.com/ArchoeraC/opencode-logo/main/plugin-manifest.json"
+const PLUGIN_BASE = PLUGIN_MANIFEST.replace(/plugin-manifest\.json.*$/, "")
+
+const THEME_REPO =
+  "https://raw.githubusercontent.com/ArchoeraC/opencode-logo-themes/main"
+
+// ================== 路径 ==================
+const DIR = join(homedir(), ".config", "opencode", "plugins", "custom-logo")
+const CURRENT = join(DIR, ".current")
+const BACKUP = join(DIR, ".plugin-backup")
+const SKIP = new Set(["tui.tsx", "common.tsx"])
+
+const SYNC = "__sync__"
+const UPDATE = "__update__"
+const ROLLBACK = "__rollback__"
+
+type Theme = (p: { theme: TuiThemeCurrent }) => any
+
+// ================== 主题加载 ==================
+async function importTheme(file: string): Promise<Theme | null> {
+  const url = pathToFileURL(join(DIR, file)).href
+  for (const u of [`${url}?t=${Date.now()}`, url]) {
+    try {
+      const mod = await import(u)
+      if (typeof mod.default === "function") return mod.default as Theme
+    } catch (e) {
+      console.error(`[custom-logo] 加载 ${file} 失败:`, e)
+    }
+  }
+  return null
+}
+
+async function scan(): Promise<Record<string, Theme>> {
+  const out: Record<string, Theme> = {}
+  let files: string[] = []
+  try {
+    files = readdirSync(DIR).filter((f) => f.endsWith(".tsx") && !SKIP.has(f))
+  } catch (e) {
+    console.error("[custom-logo] 读取目录失败:", DIR, e)
+    return out
+  }
+  for (const f of files.sort()) {
+    const t = await importTheme(f)
+    if (t) out[f.replace(/\.tsx$/, "")] = t
+  }
+  return out
+}
+
+const [themes, setThemes] = createSignal<Record<string, Theme>>(await scan())
+const [busy, setBusy] = createSignal(false)
+const [status, setStatus] = createSignal("")
+
+const names = () => Object.keys(themes()).sort()
+
+function readCurrent(): string {
+  try {
+    const v = readFileSync(CURRENT, "utf8").trim()
+    if (v in themes()) return v
+  } catch {}
+  return names()[0] ?? "furina"
+}
+
+const [current, setCurrent] = createSignal<string>(readCurrent())
+
+function applyPreset(next: string) {
+  if (!(next in themes())) return
+  setCurrent(next)
+  try {
+    writeFileSync(CURRENT, next)
+  } catch {}
+}
+
+function nextTheme() {
+  const list = names()
+  if (!list.length) return
+  applyPreset(list[(list.indexOf(current()) + 1) % list.length])
+}
+
+function bar(done: number, total: number, width = 18) {
+  if (total <= 0) return ""
+  const filled = Math.round((done / total) * width)
+  return "█".repeat(filled) + "░".repeat(Math.max(0, width - filled))
+}
+
+// ================== 首页渲染 ==================
+function HomeLogo(props: { theme: TuiThemeCurrent }) {
+  return (
+    <box flexDirection="column" alignItems="center">
+      {() => {
+        const C = themes()[current()] ?? themes()[names()[0]]
+        return C ? C(props) : null
+      }}
+      {busy() || status() ? <text> </text> : null}
+      {busy() ? <text fg="#8FD4FF">{status()}</text> : null}
+      {!busy() && status() ? <text fg="#7FD6A0">{status()}</text> : null}
+    </box>
+  )
+}
+
+// ================== 插件主体 ==================
+const tui: TuiPlugin = async (api: any) => {
+  api.slots.register({
+    mode: "replace",
+    slots: { home_logo: (ctx: any) => <HomeLogo theme={ctx.theme.current} /> },
+  })
+
+  const ui = api.ui
+
+  function flash(text: string, ms = 10000) {
+    setStatus(text)
+    setTimeout(() => {
+      if (!busy()) setStatus("")
+    }, ms)
+  }
+
+  function showMenu(
+    title: string,
+    options: { title: string; value: string; description?: string }[],
+    onPick: (v: string) => void,
+  ): boolean {
+    if (ui?.dialog?.select) {
+      ;(async () => {
+        try {
+          const r = await ui.dialog.select({ title, current: current(), options })
+          const v = typeof r === "string" ? r : r?.value
+          if (v) onPick(v)
+        } catch (e) {
+          console.error("[custom-logo] dialog.select 失败:", e)
+        }
+      })()
+      return true
+    }
+    if (ui?.dialog?.replace && ui.DialogSelect) {
+      try {
+        ui.dialog.replace(() =>
+          ui.DialogSelect({
+            title,
+            options,
+            onSelect: (o: any) => {
+              const v = typeof o === "string" ? o : o?.value
+              ui.dialog.clear?.()
+              if (v) onPick(v)
+            },
+          }),
+        )
+        return true
+      } catch (e) {
+        console.error("[custom-logo] DialogSelect 失败:", e)
+      }
+    }
+    return false
+  }
+
+  // ---------------- 主题同步 ----------------
+  async function syncThemes() {
+    if (busy()) return
+    setBusy(true)
+    setStatus("连接主题仓库…")
+    try {
+      const res = await fetch(`${THEME_REPO}/index.json?t=${Date.now()}`)
+      if (!res.ok) throw new Error(`index.json 返回 ${res.status}`)
+      const index: any = await res.json()
+      const remote: any[] = index.themes ?? []
+      if (!remote.length) throw new Error("仓库里没有主题")
+
+      const local = new Set(names())
+      const added: string[] = []
+      const failed: string[] = []
+      const total = remote.length
+
+      for (let i = 0; i < total; i++) {
+        const item = remote[i]
+        setStatus(`同步主题 ${i + 1}/${total}  ${item.name}  ${bar(i, total)}`)
+        if (local.has(item.name)) continue
+        try {
+          const fr = await fetch(`${THEME_REPO}/${item.file}?t=${Date.now()}`)
+          if (!fr.ok) throw new Error(`HTTP ${fr.status}`)
+          const text = await fr.text()
+          if (item.sha256) {
+            const got = createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex")
+            if (got !== item.sha256) throw new Error("sha256 不匹配")
+          }
+          writeFileSync(join(DIR, `${item.name}.tsx`), text)
+          const t = await importTheme(`${item.name}.tsx`)
+          if (!t) throw new Error("无法加载")
+          setThemes({ ...themes(), [item.name]: t })
+          added.push(item.name)
+        } catch (e: any) {
+          console.error(`[custom-logo] 下载 ${item.name} 失败:`, e)
+          failed.push(item.name)
+        }
+      }
+
+      setBusy(false)
+      if (!added.length && !failed.length) flash(`✅ 已是最新，共 ${names().length} 套`)
+      else if (!failed.length) flash(`✅ 新装 ${added.join(", ")}`)
+      else flash(`⚠ 成功 ${added.length} 套，失败: ${failed.join(", ")}`)
+    } catch (e: any) {
+      setBusy(false)
+      console.error("[custom-logo] 主题同步失败:", e)
+      flash(`❌ 同步失败: ${e?.message ?? e}`)
+    }
+  }
+
+  // ---------------- 插件更新 ----------------
+  async function updatePlugin() {
+    if (busy()) return
+    setBusy(true)
+    setStatus("检查插件更新…")
+    try {
+      const res = await fetch(`${PLUGIN_MANIFEST}?t=${Date.now()}`)
+      if (!res.ok) throw new Error(`manifest 返回 ${res.status}`)
+      const mf: any = await res.json()
+
+      const remoteVer = String(mf.version ?? "").trim()
+      if (!remoteVer) throw new Error("manifest 缺少 version 字段")
+
+      if (remoteVer === PLUGIN_VERSION) {
+        setBusy(false)
+        flash(`✅ 插件已是最新 v${PLUGIN_VERSION}`)
+        return
+      }
+
+      const base = String(mf.base ?? PLUGIN_BASE).replace(/\/*$/, "/")
+      const files: string[] = Array.isArray(mf.files)
+        ? mf.files
+        : ["tui.tsx", "common.tsx", "package.json"]
+      if (!files.includes("tui.tsx")) throw new Error("manifest 必须包含 tui.tsx")
+
+      // 1) 全部下载到内存（任一失败就中止，不落盘）
+      const payload: { name: string; text: string }[] = []
+      for (let i = 0; i < files.length; i++) {
+        const name = files[i]
+        setStatus(`下载插件 ${i + 1}/${files.length}  ${name}  ${bar(i, files.length)}`)
+        const fr = await fetch(`${base}${name}?t=${Date.now()}`)
+        if (!fr.ok) throw new Error(`${name} 返回 ${fr.status}`)
+        const text = await fr.text()
+        if (!text.trim()) throw new Error(`${name} 内容为空`)
+        if (name === "tui.tsx" && !text.includes("export default")) {
+          throw new Error("tui.tsx 内容异常（缺少 export default）")
+        }
+        payload.push({ name, text })
+      }
+
+      // 2) 备份当前文件
+      if (!existsSync(BACKUP)) mkdirSync(BACKUP, { recursive: true })
+      for (const { name } of payload) {
+        const src = join(DIR, name)
+        if (existsSync(src)) copyFileSync(src, join(BACKUP, name))
+      }
+      writeFileSync(join(BACKUP, ".version"), PLUGIN_VERSION)
+
+      // 3) 覆盖（先写 .new 再改名，降低写一半的风险）
+      for (const { name, text } of payload) {
+        const dst = join(DIR, name)
+        const tmp = `${dst}.new`
+        writeFileSync(tmp, text)
+        renameSync(tmp, dst)
+      }
+
+      setBusy(false)
+      flash(`✅ 插件已更新 v${PLUGIN_VERSION} → v${remoteVer}，请重启 opencode`, 15000)
+    } catch (e: any) {
+      setBusy(false)
+      console.error("[custom-logo] 插件更新失败:", e)
+      flash(`❌ 更新失败: ${e?.message ?? e}`)
+    }
+  }
+
+  // ---------------- 回滚 ----------------
+  async function rollbackPlugin() {
+    if (busy()) return
+    try {
+      if (!existsSync(BACKUP)) throw new Error("没有备份")
+      const ver = existsSync(join(BACKUP, ".version"))
+        ? readFileSync(join(BACKUP, ".version"), "utf8").trim()
+        : "unknown"
+      const files = ["tui.tsx", "common.tsx", "package.json"].filter((n) =>
+        existsSync(join(BACKUP, n)),
+      )
+      if (!files.length) throw new Error("备份目录为空")
+      for (const n of files) copyFileSync(join(BACKUP, n), join(DIR, n))
+      flash(`↩ 已回滚到 v${ver}，请重启 opencode`, 15000)
+    } catch (e: any) {
+      console.error("[custom-logo] 回滚失败:", e)
+      flash(`❌ 回滚失败: ${e?.message ?? e}`)
+    }
+  }
+
+  // ---------------- 菜单 ----------------
+  function openMenu() {
+    setStatus("")
+    const options = [
+      ...names().map((n) => ({
+        title: n === current() ? `${n}（当前）` : n,
+        value: n,
+      })),
+      { title: "⟳ 同步主题仓库", value: SYNC, description: THEME_REPO },
+      {
+        title: "⤴ 检查插件更新",
+        value: UPDATE,
+        description: `当前 v${PLUGIN_VERSION}`,
+      },
+      { title: "↩ 回滚插件版本", value: ROLLBACK, description: "恢复上次更新前" },
+    ]
+    const ok = showMenu("选择主题", options, (v) => {
+      if (v === SYNC) syncThemes()
+      else if (v === UPDATE) updatePlugin()
+      else if (v === ROLLBACK) rollbackPlugin()
+      else applyPreset(v)
+    })
+    if (!ok) {
+      console.error("[custom-logo] 当前版本没有可用的弹窗 API，请使用 /logo-sync /logo-update")
+    }
+  }
+
+  const km = api.keymap
+  if (km?.registerLayer) {
+    try {
+      km.registerLayer({
+        commands: [
+          {
+            name: "logo.pick",
+            title: "Logo → 选择主题",
+            category: "Plugin",
+            namespace: "palette",
+            slashName: "logo",
+            run: openMenu,
+          },
+          {
+            name: "logo.sync",
+            title: "Logo → 同步主题",
+            category: "Plugin",
+            namespace: "palette",
+            slashName: "logo-sync",
+            run: syncThemes,
+          },
+          {
+            name: "logo.update",
+            title: "Logo → 更新插件",
+            category: "Plugin",
+            namespace: "palette",
+            slashName: "logo-update",
+            run: updatePlugin,
+          },
+          {
+            name: "logo.rollback",
+            title: "Logo → 回滚插件",
+            category: "Plugin",
+            namespace: "palette",
+            slashName: "logo-rollback",
+            run: rollbackPlugin,
+          },
+          {
+            name: "logo.next",
+            title: "Logo → 下一套",
+            category: "Plugin",
+            namespace: "palette",
+            run: nextTheme,
+          },
+        ],
+        bindings: [{ key: "ctrl+shift+l", cmd: "logo.next", desc: "Next home logo" }],
+      })
+    } catch (e) {
+      console.error("[custom-logo] keymap 注册失败:", e)
+    }
+  }
+}
+
+export default { id: "custom-logo", tui }
