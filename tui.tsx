@@ -26,7 +26,17 @@ const THEME_REPO =
   "https://raw.githubusercontent.com/ArchoeraC/opencode-logo-themes/main"
 
 // ================== 路径 ==================
-const DIR = join(homedir(), ".config", "opencode", "plugins", "custom-logo")
+// 与 opencode 本体解析配置目录的规则保持一致，兼容各平台与环境变量覆盖：
+//   1) OPENCODE_CONFIG_DIR（直接指定 opencode 配置目录）
+//   2) XDG_CONFIG_HOME/opencode
+//   3) ~/.config/opencode
+function resolveConfigDir(): string {
+  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
+  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, "opencode")
+  return join(homedir(), ".config", "opencode")
+}
+
+const DIR = join(resolveConfigDir(), "plugins", "custom-logo")
 const CURRENT = join(DIR, ".current")
 const BACKUP = join(DIR, ".plugin-backup")
 const SKIP = new Set(["tui.tsx", "common.tsx"])
