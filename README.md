@@ -2,7 +2,8 @@
 # custom-logo 插件结构与实现说明
 
 > opencode 1.x 的 TUI 插件，把首页的 `opencode` 字样替换为自定义方块字主题。
-> 支持主题自动发现、从远程仓库同步主题、插件自我更新与回滚。
+> 支持主题自动发现、从远程仓库同步主题、多选卸载主题、插件自我更新与回滚。
+> 兼容 Linux / macOS / Windows，配置目录与 opencode 本体解析规则一致。
 
 ---
 
@@ -23,6 +24,7 @@
         ├── mtf.tsx                # 主题
         ├── neko.tsx               # 主题
         ├── .current               # 当前主题名（自动生成）
+        ├── *.tsx.disabled         # Windows 卸载时占用无法删除的残留（不会加载）
         └── .plugin-backup/        # 插件更新备份（更新后出现）
             ├── tui.tsx
             ├── common.tsx
@@ -62,7 +64,7 @@
 ```json
 {
   "name": "custom-logo",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "type": "module",
   "exports": { "./tui": "./tui.tsx" },
   "peerDependencies": {
@@ -141,7 +143,7 @@ miku
 
 ### 6. `.plugin-backup/`
 
-`/logo-update` 覆盖文件前，把旧版复制到这里：
+`logo.update`（或 `/logo` 菜单里的「检查插件更新」）覆盖文件前，把旧版复制到这里：
 
 ```
 .plugin-backup/
@@ -151,7 +153,7 @@ miku
 └── .version        # 记录备份时的版本号，如 1.0.0
 ```
 
-`/logo-rollback` 会把这里的文件复制回插件目录。
+`logo.rollback`（或 `/logo` 菜单里的「回滚插件版本」）会把这里的文件复制回插件目录。
 
 ---
 
@@ -166,9 +168,9 @@ tui.tsx
 │   ├── PLUGIN_MANIFEST     manifest 的 raw URL
 │   ├── PLUGIN_BASE         由 manifest URL 推导出的文件基地址
 │   ├── THEME_REPO          主题仓库 raw 基地址
-│   ├── DIR / CURRENT / BACKUP   路径常量
+│   ├── DIR / CURRENT / BACKUP   路径常量（DIR 由 resolveConfigDir 解析）
 │   ├── SKIP                扫描时要跳过的文件名
-│   └── SYNC / UPDATE / ROLLBACK  菜单项的内部标识
+│   └── REPO / UPDATE / ROLLBACK / UNINSTALL / INSTALL_ALL  菜单项内部标识
 ├── ② 主题加载
 │   ├── importTheme(file)   动态 import 单个主题文件
 │   └── scan()              扫描目录，返回 { 名字: 组件 }
@@ -186,22 +188,46 @@ tui.tsx
     ├── api.slots.register   挂 home_logo 插槽
     ├── flash()              显示临时提示
     ├── showMenu()           弹窗（三级回退）
-    ├── syncThemes()         主题同步
+    ├── downloadMany()/installSingle()  从仓库批量/单个安装
+    ├── openUninstallMenu()  多选卸载菜单（勾选多项后确认）
+    ├── uninstallMany(set)   批量删除主题
+    ├── removeThemeFile()    删除主题文件（Windows 占用时退化为 *.disabled）
     ├── updatePlugin()       插件自我更新
     ├── rollbackPlugin()     回滚
-    ├── openMenu()           二级菜单
+    ├── openMenu()           主菜单
     └── api.keymap.registerLayer  注册命令与快捷键
 ```
 
 ### 3.2 常量区
 
 ```ts
-const PLUGIN_VERSION = "1.0.1"
+const PLUGIN_VERSION = "1.0.4"
 const PLUGIN_MANIFEST = "https://raw.githubusercontent.com/ArchoeraC/opencode-logo/main/plugin-manifest.json"
 const PLUGIN_BASE = PLUGIN_MANIFEST.replace(/plugin-manifest\.json.*$/, "")
 const THEME_REPO = "https://raw.githubusercontent.com/ArchoeraC/opencode-logo-themes/main"
 
-const DIR = join(homedir(), ".config", "opencode", "plugins", "custom-logo")
+function resolveConfigDir() {        // 与 opencode 本体一致
+  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
+  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, "opencode")
+  return join(homedir(), ".config", "opencode")
+}
+const DIR = join(resolveConfigDir(), "plugins", "custom-logo")
 const CURRENT = join(DIR, ".current")
 const BACKUP = join(DIR, ".plugin-backup")
-const 
+```
+
+> 配置目录优先级：`OPENCODE_CONFIG_DIR` > `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`，
+> 三平台（Linux / macOS / Windows）通用，与 opencode 本体解析规则保持一致。
+
+### 3.3 命令与菜单
+
+| 命令 | 触发方式 | 作用 |
+|---|---|---|
+| `/logo`（`logo.pick`） | 斜杠 / 命令面板 | 主菜单：选择主题、从仓库安装、卸载主题、更新、回滚 |
+| `logo.repo` | 命令面板 | 从仓库安装主题（单个或全部） |
+| `logo.uninstall` | 命令面板 | 多选卸载主题 |
+| `logo.update` | 命令面板 | 检查并更新插件 |
+| `logo.rollback` | 命令面板 | 回滚插件版本 |
+| `logo.next`（`ctrl+shift+l`） | 快捷键 | 切到下一套主题 |
+
+卸载主题支持多选：菜单中勾选多项（`☑`/`☐`）后选「确认卸载」；为保证首页有内容，禁止把全部主题卸载，会自动保留至少一套。Windows 上若主题文件正被占用无法删除，会退化为重命名为 `*.tsx.disabled`（不再被加载，等同卸载）。

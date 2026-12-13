@@ -8,6 +8,7 @@ import {
   copyFileSync,
   existsSync,
   renameSync,
+  unlinkSync,
 } from "node:fs"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
@@ -16,7 +17,7 @@ import { pathToFileURL } from "node:url"
 import type { TuiPlugin, TuiThemeCurrent } from "@opencode-ai/plugin/tui"
 
 // ================== 版本与仓库 ==================
-const PLUGIN_VERSION = "1.0.2"
+const PLUGIN_VERSION = "1.0.4"
 
 const PLUGIN_MANIFEST =
   "https://raw.githubusercontent.com/ArchoeraC/opencode-logo/main/plugin-manifest.json"
@@ -45,6 +46,7 @@ const REPO = "__repo__"
 const UPDATE = "__update__"
 const ROLLBACK = "__rollback__"
 const INSTALL_ALL = "__all__"
+const UNINSTALL = "__uninstall__"
 const RECOVER = "__recover__"
 
 type Theme = (p: { theme: TuiThemeCurrent }) => any
@@ -302,6 +304,111 @@ const tui: TuiPlugin = async (api: any) => {
     }
   }
 
+  // ---------------- 卸载主题（支持多选） ----------------
+  /**
+   * 删除主题文件。
+   * Windows 上正被加载的文件无法 unlink（EBUSY/EPERM），
+   * 此时退化为重命名为 *.tsx.disabled —— 后缀不再是 .tsx，scan() 会忽略它。
+   */
+  function removeThemeFile(name: string) {
+    const file = join(DIR, `${name}.tsx`)
+    if (!existsSync(file)) return
+    try {
+      unlinkSync(file)
+      return
+    } catch (e: any) {
+      if (process.platform !== "win32") throw e
+      const disabled = `${file}.disabled`
+      if (existsSync(disabled)) unlinkSync(disabled)
+      renameSync(file, disabled)
+    }
+  }
+
+  function uninstallMany(selected: Set<string>) {
+    if (!selected.size) return
+    // 至少保留一套
+    const remain = names().filter((n) => !selected.has(n))
+    if (!remain.length) {
+      flash("⚠ 至少要保留一套主题，无法全部卸载")
+      return
+    }
+    try {
+      const removed: string[] = []
+      const failed: string[] = []
+      for (const name of selected) {
+        try {
+          removeThemeFile(name)
+          removed.push(name)
+        } catch (e: any) {
+          console.error(`[custom-logo] 卸载 ${name} 失败:`, e)
+          failed.push(name)
+        }
+      }
+      const rest = { ...themes() }
+      for (const n of removed) delete rest[n]
+      setThemes(rest)
+      if (removed.includes(current()) && remain.length) applyPreset(remain[0])
+      if (failed.length) flash(`🗑 已卸载 ${removed.length} 套，失败: ${failed.join(", ")}`)
+      else flash(`🗑 已卸载 ${removed.length} 套：${removed.join(", ")}`)
+    } catch (e: any) {
+      console.error("[custom-logo] 批量卸载失败:", e)
+      flash(`❌ 卸载失败: ${e?.message ?? e}`)
+    }
+  }
+
+  /** 打开「选择要卸载的主题」多选菜单：勾选多项后确认 */
+  function openUninstallMenu() {
+    setStatus("")
+    const selected = new Set<string>()
+
+    const confirm = "__confirm__"
+    const reopen = () => {
+      const list = names()
+      if (list.length <= 1) {
+        flash("⚠ 至少要保留一套主题，无法卸载")
+        return
+      }
+      // 过滤掉已被卸载的名字
+      for (const n of [...selected]) if (!list.includes(n)) selected.delete(n)
+
+      const leaving = list.length - selected.size
+      const options: { title: string; value: string; description?: string }[] = [
+        {
+          title: `✅ 确认卸载（已选 ${selected.size} 项）`,
+          value: confirm,
+          description: leaving <= 0 ? "至少保留一套，请先取消部分选择" : undefined,
+        },
+        ...list.map((n) => ({
+          title: `${selected.has(n) ? "☑" : "☐"} ${n}${n === current() ? "（当前）" : ""}`,
+          value: n,
+          description: n === current() ? "卸载后将自动切到其它主题" : undefined,
+        })),
+      ]
+
+      const ok = showMenu("选择要卸载的主题（可多选）", options, (v) => {
+        if (v === confirm) {
+          if (!selected.size) {
+            flash("⚠ 还没有选择任何主题")
+            reopen()
+            return
+          }
+          uninstallMany(selected)
+          return
+        }
+        if (selected.has(v)) selected.delete(v)
+        else selected.add(v)
+        reopen()
+      })
+
+      if (!ok) {
+        console.error("[custom-logo] 无弹窗 API，无法卸载主题")
+        flash("❌ 当前版本没有可用的弹窗 API")
+      }
+    }
+
+    reopen()
+  }
+
   // ---------------- 插件更新 ----------------
   async function updatePlugin() {
     if (busy()) return
@@ -393,12 +500,14 @@ const tui: TuiPlugin = async (api: any) => {
         value: n,
       })),
       { title: "⟳ 从仓库安装主题…", value: REPO },
+      { title: "🗑 卸载主题（可多选）…", value: UNINSTALL },
       { title: "⤴ 检查插件更新", value: UPDATE, description: `当前 v${PLUGIN_VERSION}` },
       { title: "↩ 回滚插件版本", value: ROLLBACK },
     ]
 
     const ok = showMenu("选择主题", options, (v) => {
       if (v === REPO) openRepoMenu()
+      else if (v === UNINSTALL) openUninstallMenu()
       else if (v === UPDATE) updatePlugin()
       else if (v === ROLLBACK) rollbackPlugin()
       else applyPreset(v)
@@ -423,6 +532,7 @@ const tui: TuiPlugin = async (api: any) => {
             run: openMenu,
           },
           { name: "logo.repo", title: "Logo → 从仓库安装", category: "Plugin", namespace: "palette", run: openRepoMenu },
+          { name: "logo.uninstall", title: "Logo → 卸载主题", category: "Plugin", namespace: "palette", run: openUninstallMenu },
           { name: "logo.update", title: "Logo → 更新插件", category: "Plugin", namespace: "palette", run: updatePlugin },
           { name: "logo.rollback", title: "Logo → 回滚插件", category: "Plugin", namespace: "palette", run: rollbackPlugin },
           { name: "logo.next", title: "Logo → 下一套", category: "Plugin", namespace: "palette", run: nextTheme },
